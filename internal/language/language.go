@@ -30,32 +30,36 @@ import (
 )
 
 const (
-	jsxExtension            = "jsx"
-	tsxExtension            = "tsx"
-	languageNameBash        = "bash"
-	languageNameCPP         = "cpp"
-	languageNameGo          = "go"
-	languageNameJava        = "java"
-	languageNameKotlin      = "kotlin"
-	languageNameLua         = "lua"
-	languageNamePython      = "python"
-	languageNameProtobuf    = "protobuf"
-	languageNameRuby        = "ruby"
-	languageNameRust        = "rust"
-	languageNameSwift       = "swift"
-	languageNameVue         = "vue"
-	languageNameWXML        = "wxml"
-	languageNameZig         = "zig"
-	grammarNameTSX          = "tsx"
-	grammarNameTypeScript   = "typescript"
-	langErrorNotInstalled   = "not-installed"
-	langErrorParseTimeout   = "parse-timeout"
-	nodeKindCall            = "call"
-	nodeKindCallExpression  = "call_expression"
-	nodeKindFieldIdentifier = "field_identifier"
-	nodeKindIdentifier      = "identifier"
-	nodeKindTypeIdentifier  = "type_identifier"
-	defaultParseTimeout     = 5 * time.Second
+	jsxExtension              = "jsx"
+	tsxExtension              = "tsx"
+	languageNameBash          = "bash"
+	languageNameCPP           = "cpp"
+	languageNameGo            = "go"
+	languageNameJava          = "java"
+	languageNameKotlin        = "kotlin"
+	languageNameLua           = "lua"
+	languageNamePython        = "python"
+	languageNameProtobuf      = "protobuf"
+	languageNameRuby          = "ruby"
+	languageNameRust          = "rust"
+	languageNameSwift         = "swift"
+	languageNameVue           = "vue"
+	languageNameWXML          = "wxml"
+	languageNameZig           = "zig"
+	grammarNameTSX            = "tsx"
+	grammarNameTypeScript     = "typescript"
+	langErrorNotInstalled     = "not-installed"
+	langErrorParseTimeout     = "parse-timeout"
+	nodeKindCall              = "call"
+	nodeKindCallExpression    = "call_expression"
+	nodeKindFieldIdentifier   = "field_identifier"
+	nodeKindIdentifier        = "identifier"
+	nodeKindTypeIdentifier    = "type_identifier"
+	nodeKindImportDeclaration = "import_declaration"
+	nodeKindImportStatement   = "import_statement"
+	nodeKindImport            = "import"
+	nodeKindPreprocInclude    = "preproc_include"
+	defaultParseTimeout       = 5 * time.Second
 )
 
 type KindOverride struct {
@@ -88,16 +92,17 @@ type Symbol struct {
 }
 
 type Config struct {
-	Name          string
-	Extensions    []string
-	Query         string
-	SigBodyChild  string
-	SigDelimiter  byte
-	KindOverrides []KindOverride
-	RefNodeTypes  []string
-	Embedded      *embeddedSpec
-	grammarName   func(ext string) string
-	loadLanguage  func(ext string) *sitter.Language
+	Name             string
+	Extensions       []string
+	Query            string
+	SigBodyChild     string
+	SigDelimiter     byte
+	KindOverrides    []KindOverride
+	RefNodeTypes     []string
+	SkipRefNodeTypes []string
+	Embedded         *embeddedSpec
+	grammarName      func(ext string) string
+	loadLanguage     func(ext string) *sitter.Language
 }
 
 type LangError struct {
@@ -139,12 +144,13 @@ var (
 
 var languages = []*Config{
 	{
-		Name:         languageNameRust,
-		Extensions:   []string{"rs"},
-		Query:        rustQuery,
-		SigDelimiter: '{',
-		RefNodeTypes: []string{nodeKindIdentifier, nodeKindTypeIdentifier, nodeKindFieldIdentifier},
-		grammarName:  func(_ string) string { return languageNameRust },
+		Name:             languageNameRust,
+		Extensions:       []string{"rs"},
+		Query:            rustQuery,
+		SigDelimiter:     '{',
+		RefNodeTypes:     []string{nodeKindIdentifier, nodeKindTypeIdentifier, nodeKindFieldIdentifier},
+		SkipRefNodeTypes: []string{"use_declaration"},
+		grammarName:      func(_ string) string { return languageNameRust },
 		loadLanguage: func(_ string) *sitter.Language {
 			return sitter.NewLanguage(tree_sitter_rust.Language())
 		},
@@ -161,6 +167,7 @@ var languages = []*Config{
 			"shorthand_property_identifier",
 			"shorthand_property_identifier_pattern",
 		},
+		SkipRefNodeTypes: []string{nodeKindImportStatement, "import_alias"},
 		grammarName: func(ext string) string {
 			if isTSXFamilyExtension(ext) {
 				return grammarNameTSX
@@ -175,75 +182,82 @@ var languages = []*Config{
 		},
 	},
 	{
-		Name:         languageNamePython,
-		Extensions:   []string{"py"},
-		Query:        pythonQuery,
-		SigBodyChild: "block",
-		RefNodeTypes: []string{nodeKindIdentifier},
-		grammarName:  func(_ string) string { return languageNamePython },
+		Name:             languageNamePython,
+		Extensions:       []string{"py"},
+		Query:            pythonQuery,
+		SigBodyChild:     "block",
+		RefNodeTypes:     []string{nodeKindIdentifier},
+		SkipRefNodeTypes: []string{nodeKindImportStatement, "import_from_statement", "future_import_statement"},
+		grammarName:      func(_ string) string { return languageNamePython },
 		loadLanguage: func(_ string) *sitter.Language {
 			return sitter.NewLanguage(tree_sitter_python.Language())
 		},
 	},
 	{
-		Name:         languageNameProtobuf,
-		Extensions:   []string{"proto"},
-		Query:        protobufQuery,
-		RefNodeTypes: []string{nodeKindIdentifier},
-		grammarName:  func(_ string) string { return languageNameProtobuf },
+		Name:             languageNameProtobuf,
+		Extensions:       []string{"proto"},
+		Query:            protobufQuery,
+		RefNodeTypes:     []string{nodeKindIdentifier},
+		SkipRefNodeTypes: []string{nodeKindImport, "package"},
+		grammarName:      func(_ string) string { return languageNameProtobuf },
 		loadLanguage: func(_ string) *sitter.Language {
 			return sitter.NewLanguage(tree_sitter_proto.Language())
 		},
 	},
 	{
-		Name:         languageNameGo,
-		Extensions:   []string{"go"},
-		Query:        goQuery,
-		SigDelimiter: '{',
-		RefNodeTypes: []string{nodeKindIdentifier, nodeKindTypeIdentifier, nodeKindFieldIdentifier},
-		grammarName:  func(_ string) string { return languageNameGo },
+		Name:             languageNameGo,
+		Extensions:       []string{"go"},
+		Query:            goQuery,
+		SigDelimiter:     '{',
+		RefNodeTypes:     []string{nodeKindIdentifier, nodeKindTypeIdentifier, nodeKindFieldIdentifier},
+		SkipRefNodeTypes: []string{nodeKindImportDeclaration, "package_clause"},
+		grammarName:      func(_ string) string { return languageNameGo },
 		loadLanguage: func(_ string) *sitter.Language {
 			return sitter.NewLanguage(tree_sitter_go.Language())
 		},
 	},
 	{
-		Name:         "c",
-		Extensions:   []string{"c"},
-		Query:        cQuery,
-		SigDelimiter: '{',
-		RefNodeTypes: []string{nodeKindIdentifier, nodeKindTypeIdentifier, nodeKindFieldIdentifier},
-		grammarName:  func(_ string) string { return "c" },
-		loadLanguage: func(_ string) *sitter.Language { return sitter.NewLanguage(tree_sitter_c.Language()) },
+		Name:             "c",
+		Extensions:       []string{"c"},
+		Query:            cQuery,
+		SigDelimiter:     '{',
+		RefNodeTypes:     []string{nodeKindIdentifier, nodeKindTypeIdentifier, nodeKindFieldIdentifier},
+		SkipRefNodeTypes: []string{nodeKindPreprocInclude},
+		grammarName:      func(_ string) string { return "c" },
+		loadLanguage:     func(_ string) *sitter.Language { return sitter.NewLanguage(tree_sitter_c.Language()) },
 	},
 	{
-		Name:         languageNameCPP,
-		Extensions:   []string{"cpp", "cc", "cxx", "h", "hpp", "hxx", "hh"},
-		Query:        cppQuery,
-		SigDelimiter: '{',
-		RefNodeTypes: []string{nodeKindIdentifier, nodeKindTypeIdentifier, nodeKindFieldIdentifier},
-		grammarName:  func(_ string) string { return languageNameCPP },
+		Name:             languageNameCPP,
+		Extensions:       []string{"cpp", "cc", "cxx", "h", "hpp", "hxx", "hh"},
+		Query:            cppQuery,
+		SigDelimiter:     '{',
+		RefNodeTypes:     []string{nodeKindIdentifier, nodeKindTypeIdentifier, nodeKindFieldIdentifier},
+		SkipRefNodeTypes: []string{nodeKindPreprocInclude, "using_declaration"},
+		grammarName:      func(_ string) string { return languageNameCPP },
 		loadLanguage: func(_ string) *sitter.Language {
 			return sitter.NewLanguage(tree_sitter_cpp.Language())
 		},
 	},
 	{
-		Name:         languageNameJava,
-		Extensions:   []string{"java"},
-		Query:        javaQuery,
-		SigDelimiter: '{',
-		RefNodeTypes: []string{nodeKindIdentifier},
-		grammarName:  func(_ string) string { return languageNameJava },
+		Name:             languageNameJava,
+		Extensions:       []string{"java"},
+		Query:            javaQuery,
+		SigDelimiter:     '{',
+		RefNodeTypes:     []string{nodeKindIdentifier, nodeKindTypeIdentifier},
+		SkipRefNodeTypes: []string{nodeKindImportDeclaration, "package_declaration"},
+		grammarName:      func(_ string) string { return languageNameJava },
 		loadLanguage: func(_ string) *sitter.Language {
 			return sitter.NewLanguage(tree_sitter_java.Language())
 		},
 	},
 	{
-		Name:         languageNameKotlin,
-		Extensions:   []string{"kt", "kts"},
-		Query:        kotlinQuery,
-		SigDelimiter: '{',
-		RefNodeTypes: []string{nodeKindIdentifier},
-		grammarName:  func(_ string) string { return languageNameKotlin },
+		Name:             languageNameKotlin,
+		Extensions:       []string{"kt", "kts"},
+		Query:            kotlinQuery,
+		SigDelimiter:     '{',
+		RefNodeTypes:     []string{nodeKindIdentifier},
+		SkipRefNodeTypes: []string{nodeKindImport, "package_header"},
+		grammarName:      func(_ string) string { return languageNameKotlin },
 		loadLanguage: func(_ string) *sitter.Language {
 			return sitter.NewLanguage(tree_sitter_kotlin.Language())
 		},
@@ -273,7 +287,7 @@ var languages = []*Config{
 		Extensions:   []string{"zig"},
 		Query:        zigQuery,
 		SigDelimiter: '{',
-		RefNodeTypes: []string{nodeKindIdentifier},
+		RefNodeTypes: []string{"IDENTIFIER", nodeKindIdentifier},
 		grammarName:  func(_ string) string { return languageNameZig },
 		loadLanguage: func(_ string) *sitter.Language {
 			return sitter.NewLanguage(tree_sitter_zig.Language())
@@ -291,12 +305,13 @@ var languages = []*Config{
 		},
 	},
 	{
-		Name:         languageNameSwift,
-		Extensions:   []string{"swift"},
-		Query:        swiftQuery,
-		SigDelimiter: '{',
-		RefNodeTypes: []string{"simple_identifier", "type_identifier"},
-		grammarName:  func(_ string) string { return languageNameSwift },
+		Name:             languageNameSwift,
+		Extensions:       []string{"swift"},
+		Query:            swiftQuery,
+		SigDelimiter:     '{',
+		RefNodeTypes:     []string{"simple_identifier", nodeKindTypeIdentifier},
+		SkipRefNodeTypes: []string{nodeKindImportDeclaration},
+		grammarName:      func(_ string) string { return languageNameSwift },
 		loadLanguage: func(_ string) *sitter.Language {
 			return sitter.NewLanguage(tree_sitter_swift.Language())
 		},
@@ -433,12 +448,6 @@ func FindReferences(languageName string, source []byte, path string, name string
 }
 
 func FindReferencesForNames(languageName string, source []byte, path string, names []string) ([]Reference, error) {
-	config, tree, _, _, err := parseSource(languageName, source, path)
-	if err != nil {
-		return nil, err
-	}
-	defer tree.Close()
-
 	nameSet := make(map[string]struct{}, len(names))
 	for _, name := range names {
 		if name == "" {
@@ -450,9 +459,25 @@ func FindReferencesForNames(languageName string, source []byte, path string, nam
 		return []Reference{}, nil
 	}
 
+	return FindReferencesMatching(languageName, source, path, func(name string) bool {
+		_, ok := nameSet[name]
+		return ok
+	})
+}
+
+func FindReferencesMatching(languageName string, source []byte, path string, match func(string) bool) ([]Reference, error) {
+	if match == nil {
+		return []Reference{}, nil
+	}
+	config, tree, _, _, err := parseSource(languageName, source, path)
+	if err != nil {
+		return nil, err
+	}
+	defer tree.Close()
+
 	references := make([]Reference, 0)
 	visit := func(node *sitter.Node) {
-		if _, ok := nameSet[node.Utf8Text(source)]; !ok {
+		if !match(node.Utf8Text(source)) {
 			return
 		}
 		references = append(references, Reference{
@@ -502,6 +527,10 @@ func walkReferenceLeaves(config *Config, root *sitter.Node, visit func(node *sit
 	for len(stack) > 0 {
 		node := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
+
+		if containsString(config.SkipRefNodeTypes, node.Kind()) {
+			continue
+		}
 
 		if node.ChildCount() == 0 && containsString(config.RefNodeTypes, node.Kind()) {
 			visit(node)

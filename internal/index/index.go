@@ -6,14 +6,15 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
+	langpkg "github.com/XDwanj/gx/internal/lang"
 	"github.com/XDwanj/gx/internal/language"
+	"github.com/XDwanj/gx/internal/util/git"
 
 	ignore "github.com/sabhiram/go-gitignore"
-
-	langpkg "github.com/XDwanj/gx/internal/lang"
 )
 
 const IndexVersion = 10
@@ -36,8 +37,9 @@ type Index struct {
 }
 
 type LoadOptions struct {
-	Verbose bool
-	Stderr  io.Writer
+	Verbose          bool
+	ShowSkippedHints bool
+	Stderr           io.Writer
 }
 
 type debugLogger struct {
@@ -46,9 +48,10 @@ type debugLogger struct {
 }
 
 type fileCandidate struct {
-	AbsPath string
-	RelPath string
-	Info    os.FileInfo
+	AbsPath  string
+	RelPath  string
+	Info     os.FileInfo
+	Language string
 }
 
 type walkState struct {
@@ -64,18 +67,31 @@ func LoadOrBuildWithOptions(root string, options LoadOptions) (*Index, error) {
 	cleanRoot := filepath.Clean(root)
 	cachePath := CachePathFor(cleanRoot)
 	logger := newDebugLogger(options)
+	showHints := options.ShowSkippedHints || options.Verbose
 	logger.Printf("index root=%s", cleanRoot)
 	logger.Printf("index cache=%s", cachePath)
 
 	entries, err := loadEntries(cachePath)
-	if err == nil && !needsUpdate(cleanRoot, entries) {
-		logger.Printf("using cached index with %d entries", len(entries))
-		return &Index{Root: cleanRoot, Entries: entries}, nil
-	}
 	if err != nil {
 		logger.Printf("cache load miss or rebuild required: %v", err)
-	} else {
-		logger.Printf("cached index stale; rebuilding from %d entries", len(entries))
+		idx := &Index{
+			Root:    cleanRoot,
+			Entries: map[string]FileData{},
+		}
+		logger.Printf("starting full index crawl")
+		missingLanguages, crawlErr := idx.fullCrawl(logger)
+		if crawlErr != nil {
+			return nil, crawlErr
+		}
+		if showHints {
+			printSkippedLanguageHints(logger.stderr, missingLanguages)
+		}
+		logger.Printf("finished full index crawl with %d entries", len(idx.Entries))
+		if saveErr := saveStore(cleanRoot, idx.Entries); saveErr != nil {
+			return nil, saveErr
+		}
+		logger.Printf("saved index cache with %d entries", len(idx.Entries))
+		return idx, nil
 	}
 
 	idx := &Index{
@@ -86,24 +102,23 @@ func LoadOrBuildWithOptions(root string, options LoadOptions) (*Index, error) {
 		idx.Entries = map[string]FileData{}
 	}
 
-	if len(idx.Entries) == 0 {
-		logger.Printf("starting full index crawl")
-		if err := idx.fullCrawl(logger); err != nil {
-			return nil, err
-		}
-		logger.Printf("finished full index crawl with %d entries", len(idx.Entries))
-	} else {
-		logger.Printf("starting incremental index update from %d entries", len(idx.Entries))
-		if err := idx.incrementalUpdate(logger); err != nil {
-			return nil, err
-		}
-		logger.Printf("finished incremental index update with %d entries", len(idx.Entries))
+	deleted, updated, missingLanguages, syncErr := idx.syncWithDisk(logger)
+	if syncErr != nil {
+		return nil, syncErr
+	}
+	if showHints {
+		printSkippedLanguageHints(logger.stderr, missingLanguages)
 	}
 
-	if err := saveStore(cleanRoot, idx.Entries); err != nil {
-		return nil, err
+	if len(deleted) == 0 && len(updated) == 0 {
+		logger.Printf("using cached index with %d entries", len(idx.Entries))
+		return idx, nil
 	}
-	logger.Printf("saved index cache with %d entries", len(idx.Entries))
+
+	logger.Printf("saving incremental index diff (deleted=%d, updated=%d, total=%d)", len(deleted), len(updated), len(idx.Entries))
+	if saveErr := applyStoreDiff(cleanRoot, deleted, updated); saveErr != nil {
+		return nil, saveErr
+	}
 	return idx, nil
 }
 
@@ -131,88 +146,45 @@ func (entry FileEntry) MTime() time.Time {
 	return time.Unix(entry.MTimeSecs, entry.MTimeNanos)
 }
 
-func needsUpdate(root string, entries map[string]FileData) bool {
-	if len(entries) == 0 {
-		return hasInstalledIndexableFiles(root)
-	}
-
-	indexedLanguages := map[string]bool{}
-	for _, data := range entries {
-		indexedLanguages[data.Meta.Language] = true
-	}
-
-	matchedCount := 0
-	_ = walk(root, func(candidate fileCandidate) error {
-		languageName := detectCandidateLanguage(candidate.AbsPath)
-		if languageName == "" {
-			return nil
-		}
-
-		data, ok := entries[candidate.RelPath]
-		if !ok {
-			if indexedLanguages[languageName] {
-				matchedCount = -1
-				return fmt.Errorf("new file")
-			}
-			return nil
-		}
-
-		if !sameModTime(data.Meta.MTime(), candidate.Info.ModTime()) {
-			matchedCount = -1
-			return fmt.Errorf("mtime changed")
-		}
-
-		matchedCount++
-		return nil
-	})
-
-	if matchedCount == -1 {
-		return true
-	}
-	return matchedCount != len(entries)
-}
-
-func hasInstalledIndexableFiles(root string) bool {
-	found := false
-	_ = walk(root, func(candidate fileCandidate) error {
-		languageName := detectCandidateLanguage(candidate.AbsPath)
-		if languageName == "" || !langpkg.IsInstalled(languageName) {
-			return nil
-		}
-		found = true
-		return fmt.Errorf("installed language file present")
-	})
-	return found
-}
-
-func (idx *Index) fullCrawl(logger *debugLogger) error {
-	missingLanguages := map[string]int{}
+func (idx *Index) fullCrawl(logger *debugLogger) (map[string]struct{}, error) {
+	missingLanguages := map[string]struct{}{}
+	installedCache := map[string]bool{}
 	processedCount := 0
 
-	return walk(idx.Root, func(candidate fileCandidate) error {
+	err := walk(idx.Root, func(candidate fileCandidate) error {
 		languageName := detectCandidateLanguage(candidate.AbsPath)
 		if languageName == "" {
+			return nil
+		}
+		if !isLanguageInstalledCached(installedCache, languageName) {
+			missingLanguages[languageName] = struct{}{}
+			logger.Printf("skipping %s: %s grammar not installed", candidate.RelPath, languageName)
 			return nil
 		}
 
 		processedCount++
 		logger.Printf("indexing %s (%s)", candidate.RelPath, languageName)
 
-		source, err := os.ReadFile(candidate.AbsPath)
-		if err != nil {
-			_, _ = fmt.Fprintf(os.Stderr, "gx: warning: failed to read %s: %v\n", candidate.AbsPath, err)
+		source, readErr := os.ReadFile(candidate.AbsPath)
+		if readErr != nil {
+			_, _ = fmt.Fprintf(logger.stderr, "gx: warning: failed to read %s: %v\n", candidate.AbsPath, readErr)
 			return nil
 		}
 
 		startedAt := time.Now()
-		symbols, err := language.ParseAndExtract(languageName, source, candidate.AbsPath)
-		if err != nil {
-			if language.IsNotInstalled(err) {
-				missingLanguages[languageName]++
-				logger.Printf("skipping %s: %v", candidate.RelPath, err)
+		symbols, parseErr := language.ParseAndExtract(languageName, source, candidate.AbsPath)
+		if parseErr != nil {
+			if language.IsNotInstalled(parseErr) {
+				missingLanguages[languageName] = struct{}{}
+				logger.Printf("skipping %s: %v", candidate.RelPath, parseErr)
 				return nil
 			}
-			logger.Printf("failed to parse %s: %v", candidate.RelPath, err)
+			// 记录解析失败/超时文件的 mtime，避免后续查询反复全量重扫同一文件。
+			idx.Entries[candidate.RelPath] = FileData{
+				Meta:    NewFileEntry(candidate.Info.ModTime(), languageName),
+				Symbols: []Symbol{},
+			}
+			logger.Printf("failed to parse %s: %v", candidate.RelPath, parseErr)
 			return nil
 		}
 
@@ -224,37 +196,43 @@ func (idx *Index) fullCrawl(logger *debugLogger) error {
 		logIndexProgress(logger, processedCount, len(idx.Entries), "full crawl")
 		return nil
 	})
+	return missingLanguages, err
 }
 
-func (idx *Index) incrementalUpdate(logger *debugLogger) error {
-	onDisk := map[string]fileCandidate{}
-	missingLanguages := map[string]bool{}
-	processedCount := 0
+func (idx *Index) syncWithDisk(logger *debugLogger) ([]string, map[string]FileData, map[string]struct{}, error) {
+	onDisk := make(map[string]fileCandidate, len(idx.Entries))
+	missingLanguages := map[string]struct{}{}
+	installedCache := map[string]bool{}
 
 	if err := walk(idx.Root, func(candidate fileCandidate) error {
 		languageName := detectCandidateLanguage(candidate.AbsPath)
 		if languageName == "" {
 			return nil
 		}
+		if !isLanguageInstalledCached(installedCache, languageName) {
+			missingLanguages[languageName] = struct{}{}
+			return nil
+		}
+		candidate.Language = languageName
 		onDisk[candidate.RelPath] = candidate
 		return nil
 	}); err != nil {
-		return err
+		return nil, nil, nil, err
 	}
 
+	deleted := make([]string, 0)
 	for path := range idx.Entries {
 		if _, ok := onDisk[path]; !ok {
 			delete(idx.Entries, path)
+			deleted = append(deleted, path)
 		}
 	}
 
+	updated := map[string]FileData{}
+	processedCount := 0
 	for relPath, candidate := range onDisk {
-		languageName := detectCandidateLanguage(candidate.AbsPath)
-		if languageName == "" {
-			continue
-		}
 		data, ok := idx.Entries[relPath]
-		if ok && sameModTime(data.Meta.MTime(), candidate.Info.ModTime()) {
+		if ok && data.Meta.Language == candidate.Language && sameModTime(data.Meta.MTime(), candidate.Info.ModTime()) {
 			continue
 		}
 
@@ -265,29 +243,62 @@ func (idx *Index) incrementalUpdate(logger *debugLogger) error {
 		}
 
 		processedCount++
-		logger.Printf("re-indexing %s (%s)", relPath, languageName)
+		logger.Printf("re-indexing %s (%s)", relPath, candidate.Language)
 		startedAt := time.Now()
-		symbols, err := language.ParseAndExtract(languageName, source, candidate.AbsPath)
+		symbols, err := language.ParseAndExtract(candidate.Language, source, candidate.AbsPath)
 		if err != nil {
 			if language.IsNotInstalled(err) {
-				missingLanguages[languageName] = true
+				missingLanguages[candidate.Language] = struct{}{}
+				continue
 			}
+			// 记录解析失败/超时文件的 mtime，直到文件变更后再重试。
+			entry := FileData{
+				Meta:    NewFileEntry(candidate.Info.ModTime(), candidate.Language),
+				Symbols: []Symbol{},
+			}
+			idx.Entries[relPath] = entry
+			updated[relPath] = entry
 			logger.Printf("failed to parse %s: %v", relPath, err)
 			continue
 		}
 
-		idx.Entries[relPath] = FileData{
-			Meta:    NewFileEntry(candidate.Info.ModTime(), languageName),
+		entry := FileData{
+			Meta:    NewFileEntry(candidate.Info.ModTime(), candidate.Language),
 			Symbols: toIndexSymbols(symbols),
 		}
+		idx.Entries[relPath] = entry
+		updated[relPath] = entry
 		logIndexedFile(logger, relPath, time.Since(startedAt), len(symbols))
 		logIndexProgress(logger, processedCount, len(idx.Entries), "incremental update")
 	}
 
-	for languageName := range missingLanguages {
-		_, _ = fmt.Fprintf(os.Stderr, "gx: skipping .%s files — enable with: gx lang enable %s\n", language.PrimaryExtension(languageName), languageName)
+	return deleted, updated, missingLanguages, nil
+}
+
+func isLanguageInstalledCached(cache map[string]bool, languageName string) bool {
+	if installed, ok := cache[languageName]; ok {
+		return installed
 	}
-	return nil
+	installed := langpkg.IsInstalled(languageName)
+	cache[languageName] = installed
+	return installed
+}
+
+func printSkippedLanguageHints(stderr io.Writer, missingLanguages map[string]struct{}) {
+	if len(missingLanguages) == 0 {
+		return
+	}
+	if stderr == nil {
+		stderr = os.Stderr
+	}
+	names := make([]string, 0, len(missingLanguages))
+	for name := range missingLanguages {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, languageName := range names {
+		_, _ = fmt.Fprintf(stderr, "gx: skipping .%s files — enable with: gx lang enable %s\n", language.PrimaryExtension(languageName), languageName)
+	}
 }
 
 func newDebugLogger(options LoadOptions) *debugLogger {
@@ -357,7 +368,59 @@ func walk(root string, visit func(fileCandidate) error) error {
 	seenDirs := map[string]struct{}{
 		cleanRoot: {},
 	}
-	return walkDirectory(cleanRoot, cleanRoot, "", rootState, seenDirs, visit)
+	visited := map[string]struct{}{}
+	wrappedVisit := func(candidate fileCandidate) error {
+		visited[candidate.RelPath] = struct{}{}
+		return visit(candidate)
+	}
+	if err := walkDirectory(cleanRoot, cleanRoot, "", rootState, seenDirs, wrappedVisit); err != nil {
+		return err
+	}
+
+	tracked := git.TrackedFiles(cleanRoot)
+	if len(tracked) == 0 {
+		return nil
+	}
+
+	gxIgnoreCache := map[string]bool{}
+	for relPath := range tracked {
+		if _, already := visited[relPath]; already {
+			continue
+		}
+		if hasGXIgnoreAncestor(cleanRoot, relPath, gxIgnoreCache) {
+			continue
+		}
+		absPath := filepath.Join(cleanRoot, relPath)
+		info, _, isDir, ok := resolveWalkEntry(absPath)
+		if !ok || isDir {
+			continue
+		}
+		if err := visit(fileCandidate{
+			AbsPath: absPath,
+			RelPath: relPath,
+			Info:    info,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func hasGXIgnoreAncestor(root string, relPath string, cache map[string]bool) bool {
+	dir := filepath.Dir(relPath)
+	if dir == "." || dir == "" {
+		return false
+	}
+	if ignored, ok := cache[dir]; ok {
+		return ignored
+	}
+	if hasGXIgnoreAncestor(root, dir, cache) {
+		cache[dir] = true
+		return true
+	}
+	ignored := fileExists(filepath.Join(root, dir, gxIgnoreFileName))
+	cache[dir] = ignored
+	return ignored
 }
 
 func walkDirectory(root string, physicalDir string, relDir string, state walkState, seenDirs map[string]struct{}, visit func(fileCandidate) error) error {

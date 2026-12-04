@@ -282,8 +282,8 @@ func TestVueEmbeddedReferences(t *testing.T) {
 	for _, reference := range references {
 		lines[reference.Line] = true
 	}
-	if !lines[7] || !lines[10] {
-		t.Fatalf("expected deleteBanner import (line 7) and call (line 10), got %+v", references)
+	if lines[7] || !lines[10] {
+		t.Fatalf("expected deleteBanner import (line 7) filtered and call (line 10) kept, got %+v", references)
 	}
 
 	references, err = FindReferencesForNames("vue", source, "index.vue", []string{"handleDelete"})
@@ -326,5 +326,69 @@ func TestWxmlEmbeddedReferences(t *testing.T) {
 		if !seen[want] {
 			t.Fatalf("expected reference name %q in %v", want, names)
 		}
+	}
+}
+
+func TestFindReferencesJavaTypesAndSkipImports(t *testing.T) {
+	if _, _, _, _, err := parseSource("java", nil, "probe.java"); err != nil {
+		t.Skipf("java not installed: %v", err)
+	}
+	source := `package com.example.StringRedisTemplate;
+
+import org.springframework.data.redis.core.StringRedisTemplate;
+
+public class Demo extends StringRedisTemplate {
+    private StringRedisTemplate field;
+
+    public StringRedisTemplate create(StringRedisTemplate arg) {
+        StringRedisTemplate local = new StringRedisTemplate();
+        return local;
+    }
+}
+`
+	references, err := FindReferencesForNames("java", []byte(source), "Demo.java", []string{"StringRedisTemplate"})
+	if err != nil {
+		t.Fatalf("FindReferencesForNames: %v", err)
+	}
+
+	lines := map[int]bool{}
+	for _, reference := range references {
+		lines[reference.Line] = true
+	}
+	if lines[1] {
+		t.Fatalf("package declaration on line 1 should be skipped: %+v", references)
+	}
+	if lines[3] {
+		t.Fatalf("import declaration on line 3 should be skipped: %+v", references)
+	}
+	for _, wantLine := range []int{5, 6, 8, 9} {
+		if !lines[wantLine] {
+			t.Fatalf("expected type reference on line %d, got %+v", wantLine, references)
+		}
+	}
+}
+
+func TestFindReferencesGoSkipsImports(t *testing.T) {
+	source := `package demo
+
+import "fmt"
+
+func run() {
+	fmt.Println("hi")
+}
+`
+	references, err := FindReferencesForNames("go", []byte(source), "demo.go", []string{"demo", "fmt"})
+	if err != nil {
+		t.Fatalf("FindReferencesForNames: %v", err)
+	}
+	lines := map[int]bool{}
+	for _, reference := range references {
+		lines[reference.Line] = true
+	}
+	if lines[1] || lines[3] {
+		t.Fatalf("package/import lines should be skipped, got %+v", references)
+	}
+	if !lines[6] {
+		t.Fatalf("expected usage on line 6, got %+v", references)
 	}
 }

@@ -1,19 +1,29 @@
 package query
 
 import (
-	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/XDwanj/gx/internal/index"
 	"github.com/XDwanj/gx/internal/language"
 )
 
+type referenceTarget struct {
+	path string
+	data index.FileData
+}
+
 func (service *Service) References(idx *index.Index, intent Intent, scope Scope, page Page, unique bool) error {
 	if err := validateDecideIntent(intent); err != nil {
+		return err
+	}
+	matcher, err := compileNameMatcher(intent.Name)
+	if err != nil {
 		return err
 	}
 	resolvedIdx, filter, err := service.resolveQueryContext(idx, scope)
@@ -21,57 +31,21 @@ func (service *Service) References(idx *index.Index, intent Intent, scope Scope,
 		return err
 	}
 
-	matchedNames, err := findReferenceNames(resolvedIdx, intent.Name, filter)
-	if err != nil {
-		return err
-	}
-	if len(matchedNames) == 0 {
-		return service.writeEmptyPage(page)
-	}
-
-	rows := make([]ReferenceRow, 0)
-	nameBytes := make([][]byte, 0, len(matchedNames))
-	for _, matchedName := range matchedNames {
-		nameBytes = append(nameBytes, []byte(matchedName))
-	}
+	targets := make([]referenceTarget, 0, len(resolvedIdx.Entries))
 	for path, data := range resolvedIdx.Entries {
 		if filter != nil && !filter.contains(path) {
 			continue
 		}
-
-		source, err := os.ReadFile(filepath.Join(resolvedIdx.Root, path))
-		if err != nil || !containsAnyName(source, nameBytes) {
-			continue
-		}
-
-		lines := splitLines(source)
-		references, findErr := language.FindReferencesForNames(
-			data.Meta.Language,
-			source,
-			filepath.Join(resolvedIdx.Root, path),
-			matchedNames,
-		)
-		if findErr != nil {
-			if language.IsNotInstalled(findErr) {
-				return findErr
-			}
-			continue
-		}
-
-		for _, reference := range references {
-			context := ""
-			if reference.Line-1 >= 0 && reference.Line-1 < len(lines) {
-				context = strings.TrimSpace(lines[reference.Line-1])
-			}
-			rows = append(rows, ReferenceRow{
-				File:    displayPath(path),
-				Line:    reference.Line,
-				Caller:  findEnclosingSymbol(data.Symbols, reference.ByteOffset),
-				Context: context,
-			})
-		}
+		targets = append(targets, referenceTarget{path: path, data: data})
+	}
+	if len(targets) == 0 {
+		return service.writeEmptyPage(page)
 	}
 
+	rows, err := scanReferencesParallel(resolvedIdx.Root, targets, matcher)
+	if err != nil {
+		return err
+	}
 	if len(rows) == 0 {
 		return service.writeEmptyPage(page)
 	}
@@ -142,86 +116,85 @@ func (service *Service) References(idx *index.Index, intent Intent, scope Scope,
 	return service.writeRows(deduped, info)
 }
 
-func findMatchingSymbolNames(idx *index.Index, nameGlob string) ([]string, error) {
-	names := make([]string, 0)
-	seen := make(map[string]struct{})
-	for _, data := range idx.Entries {
-		for _, symbol := range data.Symbols {
-			ok, err := globMatch(nameGlob, symbol.Name)
-			if err != nil {
-				return nil, err
-			}
-			if !ok {
-				continue
-			}
-			if _, exists := seen[symbol.Name]; exists {
-				continue
-			}
-			seen[symbol.Name] = struct{}{}
-			names = append(names, symbol.Name)
-		}
+func scanReferencesParallel(root string, targets []referenceTarget, matcher *nameMatcher) ([]ReferenceRow, error) {
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 1 {
+		workers = 1
 	}
-	sort.Strings(names)
-	return names, nil
-}
-
-func findReferenceNames(idx *index.Index, nameGlob string, filter *scopeFilter) ([]string, error) {
-	names, err := findMatchingSymbolNames(idx, nameGlob)
-	if err != nil {
-		return nil, err
-	}
-	if len(names) > 0 {
-		return names, nil
-	}
-	return findMatchingReferenceNames(idx, nameGlob, filter)
-}
-
-func findMatchingReferenceNames(idx *index.Index, nameGlob string, filter *scopeFilter) ([]string, error) {
-	names := make([]string, 0)
-	seen := make(map[string]struct{})
-	for path, data := range idx.Entries {
-		if filter != nil && !filter.contains(path) {
-			continue
-		}
-
-		source, err := os.ReadFile(filepath.Join(idx.Root, path))
-		if err != nil {
-			continue
-		}
-
-		referenceNames, err := language.FindReferenceNames(data.Meta.Language, source, filepath.Join(idx.Root, path))
-		if err != nil {
-			if language.IsNotInstalled(err) {
-				return nil, err
-			}
-			continue
-		}
-
-		for _, name := range referenceNames {
-			ok, err := globMatch(nameGlob, name)
-			if err != nil {
-				return nil, err
-			}
-			if !ok {
-				continue
-			}
-			if _, exists := seen[name]; exists {
-				continue
-			}
-			seen[name] = struct{}{}
-			names = append(names, name)
-		}
+	if workers > len(targets) {
+		workers = len(targets)
 	}
 
-	sort.Strings(names)
-	return names, nil
-}
-
-func containsAnyName(source []byte, names [][]byte) bool {
-	for _, name := range names {
-		if bytes.Contains(source, name) {
-			return true
-		}
+	jobs := make(chan referenceTarget, len(targets))
+	for _, target := range targets {
+		jobs <- target
 	}
-	return false
+	close(jobs)
+
+	perWorker := make([][]ReferenceRow, workers)
+	var firstErr error
+	var errOnce sync.Once
+	var wg sync.WaitGroup
+
+	for workerIdx := 0; workerIdx < workers; workerIdx++ {
+		wg.Add(1)
+		go func(slot int) {
+			defer wg.Done()
+			localRows := make([]ReferenceRow, 0)
+			for target := range jobs {
+				absPath := filepath.Join(root, target.path)
+				source, readErr := os.ReadFile(absPath)
+				if readErr != nil || !matcher.matchesSource(source) {
+					continue
+				}
+
+				references, findErr := language.FindReferencesMatching(
+					target.data.Meta.Language,
+					source,
+					absPath,
+					matcher.Match,
+				)
+				if findErr != nil {
+					if language.IsNotInstalled(findErr) {
+						errOnce.Do(func() { firstErr = findErr })
+					}
+					continue
+				}
+				if len(references) == 0 {
+					continue
+				}
+
+				lines := splitLines(source)
+				display := displayPath(target.path)
+				for _, reference := range references {
+					context := ""
+					if reference.Line-1 >= 0 && reference.Line-1 < len(lines) {
+						context = strings.TrimSpace(lines[reference.Line-1])
+					}
+					localRows = append(localRows, ReferenceRow{
+						File:    display,
+						Line:    reference.Line,
+						Caller:  findEnclosingSymbol(target.data.Symbols, reference.ByteOffset),
+						Context: context,
+					})
+				}
+			}
+			perWorker[slot] = localRows
+		}(workerIdx)
+	}
+
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+
+	total := 0
+	for _, batch := range perWorker {
+		total += len(batch)
+	}
+	rows := make([]ReferenceRow, 0, total)
+	for _, batch := range perWorker {
+		rows = append(rows, batch...)
+	}
+	return rows, nil
 }

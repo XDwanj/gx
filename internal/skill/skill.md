@@ -121,7 +121,7 @@ gx symbols --name '*Search*' --limit 20 --offset 20 internal/tmdb
 
 Use `definition` when you already know the symbol and want the body immediately.
 
-- Returns `{file, line, body}` rows. `body` holds the symbol source; `truncated` and `lines` appear when `--max-lines` cuts the body.
+- Default output prints numbered source blocks (`<file>:<start>-<end>` followed by `<line> | <code>`) for direct reading and piping (for example `gx definition ... | rg`). `--json` returns `{file, line, end_line, body}` rows (`truncated` and `lines` appear when `--max-lines` cuts the body).
 - Accepts files, directories, path globs, or a mix.
 - `--include` and `--exclude` filter indexed file paths using glob matching. `--include` can temporarily bring back matching files hidden by `.gitignore` or `.ignore`.
 - Default result limit is `5`.
@@ -144,7 +144,7 @@ gx definition --name 'User' internal/model/user.go | rg '\bEmail\b'
 
 Use `references` to find usages and impact.
 
-- Commonly includes the definition site as well.
+- `references` skips `import`/`package` declarations and focuses on actual code usages (including the definition site).
 - Accepts files, directories, path globs, or a mix.
 - `--include` and `--exclude` filter indexed file paths using glob matching. `--include` can temporarily bring back matching files hidden by `.gitignore` or `.ignore`.
 - `--unique` deduplicates by enclosing function.
@@ -225,7 +225,7 @@ Why they are bad:
 - `symbols`, `definition`, and `references` also accept repeatable `--include` and `--exclude` glob filters over indexed file paths. `--include` can temporarily re-index matching ignored files for the current query.
 - Prefer the smallest scope that answers the question.
 - `-C DIR` runs `gx` as if started in `DIR`.
-- A directory excluded by `.gitignore`/`.ignore` (for example `frontend/` at a repo root) silently returns zero results at the parent root. Run `gx -C path/to/subdir` to query inside it, or add `--include 'subdir/**'` to bring the matching files back inside the current query.
+- A directory excluded by `.gitignore`/`.ignore` (for example `frontend/` at a repo root) silently returns zero results at the parent root, unless files inside it are git-tracked or passed as explicit file path arguments. Run `gx -C path/to/subdir` to query inside an untracked ignored directory, or add `--include 'subdir/**'` to bring matching files back inside the current query.
 
 Examples:
 
@@ -241,7 +241,7 @@ gx references --unique --name 'Search' internal/tmdb/search.go internal/tools
 
 ## Output Mode
 
-Use default output for terminal reading. Use `--json` when another tool or script will consume the result, or when an agent needs structured fields.
+Use default output for terminal reading (compact TOON tables for list commands, and numbered source blocks for `definition`). Use `--json` when another tool or script will consume the result, or when an agent needs structured fields.
 
 List results are wrapped in an envelope: `{"rows": [...], "page": {...}}`. The `page` object carries `total`, `offset`, `next_offset` (absent or 0 when no next page), and `out_of_range` (true when `--offset` exceeds `total`). Use `next_offset` for machine pagination instead of parsing stderr hints.
 

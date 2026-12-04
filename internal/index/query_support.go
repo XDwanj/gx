@@ -6,11 +6,13 @@ import (
 	"strings"
 
 	"github.com/XDwanj/gx/internal/language"
+	"github.com/XDwanj/gx/internal/util/git"
 )
 
 type IgnoreMatcher struct {
-	root   string
-	states map[string]walkState
+	root    string
+	states  map[string]walkState
+	tracked map[string]struct{}
 }
 
 func NewIgnoreMatcher(root string) *IgnoreMatcher {
@@ -18,8 +20,9 @@ func NewIgnoreMatcher(root string) *IgnoreMatcher {
 	return &IgnoreMatcher{
 		root: cleanRoot,
 		states: map[string]walkState{
-			cleanRoot: buildWalkState(cleanRoot, cleanRoot, walkState{}),
+			cleanRoot: buildWalkState("", cleanRoot, walkState{}),
 		},
+		tracked: git.TrackedFiles(cleanRoot),
 	}
 }
 
@@ -29,11 +32,23 @@ func (matcher *IgnoreMatcher) Matches(relPath string, isDir bool) bool {
 	}
 
 	cleanRelPath := filepath.Clean(relPath)
+	if !isDir && matcher.isTracked(cleanRelPath) {
+		return false
+	}
+
 	state, ok := matcher.stateForPath(cleanRelPath)
 	if !ok {
 		return false
 	}
 	return state.matches(cleanRelPath, isDir)
+}
+
+func (matcher *IgnoreMatcher) isTracked(relPath string) bool {
+	if len(matcher.tracked) == 0 {
+		return false
+	}
+	_, ok := matcher.tracked[relPath]
+	return ok
 }
 
 func (matcher *IgnoreMatcher) stateForPath(relPath string) (walkState, bool) {
@@ -63,7 +78,15 @@ func (matcher *IgnoreMatcher) stateForDir(dir string) (walkState, bool) {
 		return walkState{}, false
 	}
 
-	state := buildWalkState(matcher.root, cleanDir, parentState)
+	relScope, err := filepath.Rel(matcher.root, cleanDir)
+	if err != nil {
+		return walkState{}, false
+	}
+	if relScope == "." {
+		relScope = ""
+	}
+
+	state := buildWalkState(relScope, cleanDir, parentState)
 	matcher.states[cleanDir] = state
 	return state, true
 }

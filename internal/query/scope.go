@@ -11,37 +11,89 @@ import (
 )
 
 func (service *Service) resolveQueryContext(idx *index.Index, scope Scope) (*index.Index, *scopeFilter, error) {
-	preparedIdx, matchers, err := preparePathQueryIndex(idx, scope)
+	preparedIdx, matchers, explicitFiles, err := preparePathQueryIndex(idx, scope)
 	if err != nil {
 		return nil, nil, err
 	}
-	filter, err := service.resolvePaths(preparedIdx, scope, matchers)
+	filter, err := service.resolvePaths(preparedIdx, scope, matchers, explicitFiles)
 	if err != nil {
 		return nil, nil, err
 	}
 	return preparedIdx, filter, nil
 }
 
-func preparePathQueryIndex(idx *index.Index, scope Scope) (*index.Index, pathFilterMatchers, error) {
+func preparePathQueryIndex(idx *index.Index, scope Scope) (*index.Index, pathFilterMatchers, map[string]struct{}, error) {
 	includeMatchers, err := compilePathGlobs(scope.Include, idx.Root)
 	if err != nil {
-		return nil, pathFilterMatchers{}, err
+		return nil, pathFilterMatchers{}, nil, err
 	}
 	excludeMatchers, err := compilePathGlobs(scope.Exclude, idx.Root)
 	if err != nil {
-		return nil, pathFilterMatchers{}, err
+		return nil, pathFilterMatchers{}, nil, err
 	}
 
 	preparedIdx, err := withIncludedEntries(idx, includeMatchers)
 	if err != nil {
-		return nil, pathFilterMatchers{}, err
+		return nil, pathFilterMatchers{}, nil, err
+	}
+
+	preparedIdx, explicitFiles, err := withExplicitFileEntries(preparedIdx, scope.Targets)
+	if err != nil {
+		return nil, pathFilterMatchers{}, nil, err
 	}
 
 	return preparedIdx, pathFilterMatchers{
 		includes: includeMatchers,
 		excludes: excludeMatchers,
 		ignore:   index.NewIgnoreMatcher(idx.Root),
-	}, nil
+	}, explicitFiles, nil
+}
+
+func withExplicitFileEntries(idx *index.Index, targets []string) (*index.Index, map[string]struct{}, error) {
+	if len(targets) == 0 {
+		return idx, nil, nil
+	}
+
+	preparedIdx := idx
+	explicitFiles := map[string]struct{}{}
+	for _, target := range targets {
+		relPath := normalizeRelativePath(target, idx.Root)
+		absPath := filepath.Join(idx.Root, relPath)
+		info, statErr := os.Stat(absPath)
+		if statErr != nil || info.IsDir() {
+			continue
+		}
+
+		explicitFiles[relPath] = struct{}{}
+		if _, ok := preparedIdx.Entries[relPath]; ok {
+			continue
+		}
+
+		data, indexable, loadErr := index.LoadFileData(idx.Root, relPath)
+		if loadErr != nil {
+			return nil, nil, loadErr
+		}
+		if !indexable {
+			continue
+		}
+
+		if preparedIdx == idx {
+			preparedIdx = cloneIndexWithExtra(idx)
+		}
+		preparedIdx.Entries[relPath] = data
+	}
+	return preparedIdx, explicitFiles, nil
+}
+
+func cloneIndexWithExtra(idx *index.Index) *index.Index {
+	clonedEntries := make(map[string]index.FileData, len(idx.Entries)+1)
+	for existingPath, existingData := range idx.Entries {
+		clonedEntries[existingPath] = existingData
+	}
+	return &index.Index{
+		Root:    idx.Root,
+		Entries: clonedEntries,
+	}
 }
 
 func withIncludedEntries(idx *index.Index, includes []compiledGlob) (*index.Index, error) {
@@ -85,14 +137,7 @@ func withIncludedEntries(idx *index.Index, includes []compiledGlob) (*index.Inde
 		}
 
 		if preparedIdx == idx {
-			clonedEntries := make(map[string]index.FileData, len(idx.Entries)+1)
-			for existingPath, existingData := range idx.Entries {
-				clonedEntries[existingPath] = existingData
-			}
-			preparedIdx = &index.Index{
-				Root:    idx.Root,
-				Entries: clonedEntries,
-			}
+			preparedIdx = cloneIndexWithExtra(idx)
 		}
 		preparedIdx.Entries[relPath] = data
 		return nil
@@ -104,7 +149,9 @@ func withIncludedEntries(idx *index.Index, includes []compiledGlob) (*index.Inde
 	return preparedIdx, nil
 }
 
-func (service *Service) resolvePaths(idx *index.Index, scope Scope, matchers pathFilterMatchers) (*scopeFilter, error) {
+func (service *Service) resolvePaths(
+	idx *index.Index, scope Scope, matchers pathFilterMatchers, explicitFiles map[string]struct{},
+) (*scopeFilter, error) {
 	filter := &scopeFilter{
 		isSingleFile: len(scope.Targets) == 1,
 		paths:        make(map[string]struct{}),
@@ -114,7 +161,7 @@ func (service *Service) resolvePaths(idx *index.Index, scope Scope, matchers pat
 		for path := range idx.Entries {
 			filter.paths[path] = struct{}{}
 		}
-		return applyPathGlobs(filter, matchers.includes, matchers.excludes, matchers.ignore), nil
+		return applyPathGlobs(filter, matchers.includes, matchers.excludes, matchers.ignore, explicitFiles), nil
 	}
 
 	missingPaths := make([]string, 0)
@@ -174,7 +221,7 @@ func (service *Service) resolvePaths(idx *index.Index, scope Scope, matchers pat
 		return nil, missingPathsError(missingPaths)
 	}
 
-	return applyPathGlobs(filter, matchers.includes, matchers.excludes, matchers.ignore), nil
+	return applyPathGlobs(filter, matchers.includes, matchers.excludes, matchers.ignore, explicitFiles), nil
 }
 
 func (filter *scopeFilter) contains(path string) bool {
@@ -185,7 +232,13 @@ func (filter *scopeFilter) contains(path string) bool {
 	return ok
 }
 
-func applyPathGlobs(filter *scopeFilter, includes []compiledGlob, excludes []compiledGlob, ignoreMatcher *index.IgnoreMatcher) *scopeFilter {
+func applyPathGlobs(
+	filter *scopeFilter,
+	includes []compiledGlob,
+	excludes []compiledGlob,
+	ignoreMatcher *index.IgnoreMatcher,
+	explicitFiles map[string]struct{},
+) *scopeFilter {
 	if filter == nil {
 		return nil
 	}
@@ -202,7 +255,8 @@ func applyPathGlobs(filter *scopeFilter, includes []compiledGlob, excludes []com
 		if len(includes) > 0 && !included {
 			continue
 		}
-		if ignoreMatcher != nil && ignoreMatcher.Matches(path, false) && !included {
+		_, explicit := explicitFiles[path]
+		if ignoreMatcher != nil && ignoreMatcher.Matches(path, false) && !included && !explicit {
 			continue
 		}
 		if anyPathGlobMatches(excludes, path) {

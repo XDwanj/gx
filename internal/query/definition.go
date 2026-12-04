@@ -1,7 +1,9 @@
 package query
 
 import (
+	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/XDwanj/gx/internal/index"
@@ -33,25 +35,25 @@ func (service *Service) Definition(idx *index.Index, intent Intent, scope Scope,
 	}
 
 	if len(matches) == 0 {
-		return service.writeEmptyPage(page)
+		return service.writeEmptyDefinition(page)
 	}
 
 	sortDefinitionMatches(matches)
 	if intent.DefinedIn != "" {
-		target, err := service.resolveTarget(resolvedIdx, intent)
-		if err != nil {
-			return err
+		target, targetErr := service.resolveTarget(resolvedIdx, intent)
+		if targetErr != nil {
+			return targetErr
 		}
-		siblings, err := service.collectSiblings(resolvedIdx, intent)
-		if err != nil {
-			return err
+		siblings, sibErr := service.collectSiblings(resolvedIdx, intent)
+		if sibErr != nil {
+			return sibErr
 		}
 		matches, err = service.filterDefsWithDecide(resolvedIdx, intent.Name, target, siblings, matches)
 		if err != nil {
 			return err
 		}
 		if len(matches) == 0 {
-			return service.writeEmptyPage(page)
+			return service.writeEmptyDefinition(page)
 		}
 	}
 	matches, info := paginateRows(matches, page)
@@ -67,6 +69,7 @@ func (service *Service) Definition(idx *index.Index, intent Intent, scope Scope,
 		if body != "" {
 			lineCount = strings.Count(body, "\n") + 1
 		}
+		shownLines := lineCount
 		result := DefinitionResult{
 			File: displayPath(match.path),
 			Line: startLine,
@@ -77,6 +80,10 @@ func (service *Service) Definition(idx *index.Index, intent Intent, scope Scope,
 			result.Truncated = true
 			result.Lines = lineCount
 			result.Body = strings.Join(lines[:maxLines], "\n")
+			shownLines = maxLines
+		}
+		if startLine > 0 && shownLines > 0 {
+			result.EndLine = startLine + shownLines - 1
 		}
 		results = append(results, result)
 	}
@@ -85,18 +92,76 @@ func (service *Service) Definition(idx *index.Index, intent Intent, scope Scope,
 	if service.json {
 		return output.PrintJSON(service.stdout, resultEnvelope{Rows: results, Page: resultPageFor(info)})
 	}
-	return output.PrintTOON(service.stdout, resultEnvelope{Rows: results, Page: resultPageFor(info)})
+	if len(results) == 0 {
+		return nil
+	}
+	_, err = fmt.Fprint(service.stdout, formatDefinitionBlocks(results))
+	return err
+}
+
+func (service *Service) writeEmptyDefinition(page Page) error {
+	if service.json {
+		return service.writeEmptyPage(page)
+	}
+	_, _ = fmt.Fprintln(service.stderr, "gx: no matches")
+	return nil
+}
+
+// formatDefinitionBlocks 将定义结果渲染为带真实文件行号的多行代码块，
+// 方便人类与 AI Agent 直接阅读和定位行号。
+func formatDefinitionBlocks(results []DefinitionResult) string {
+	var builder strings.Builder
+	for idx, result := range results {
+		if idx > 0 {
+			builder.WriteByte('\n')
+		}
+		builder.WriteString(formatDefinitionHeader(result))
+		builder.WriteByte('\n')
+		if result.Body == "" {
+			continue
+		}
+		lines := strings.Split(strings.ReplaceAll(result.Body, "\r\n", "\n"), "\n")
+		if result.Line <= 0 {
+			for _, line := range lines {
+				builder.WriteString(line)
+				builder.WriteByte('\n')
+			}
+			continue
+		}
+		endLine := result.Line + len(lines) - 1
+		width := len(strconv.Itoa(endLine))
+		for offset, line := range lines {
+			fmt.Fprintf(&builder, "%*d | %s\n", width, result.Line+offset, line)
+		}
+	}
+	return builder.String()
+}
+
+func formatDefinitionHeader(result DefinitionResult) string {
+	var header string
+	switch {
+	case result.Line <= 0:
+		header = result.File
+	case result.EndLine > result.Line:
+		header = fmt.Sprintf("%s:%d-%d", result.File, result.Line, result.EndLine)
+	default:
+		header = fmt.Sprintf("%s:%d", result.File, result.Line)
+	}
+	if result.Truncated {
+		return fmt.Sprintf("%s (truncated, %d lines total)", header, result.Lines)
+	}
+	return header
 }
 
 func findDefinitionMatches(idx *index.Index, intent Intent) ([]definitionMatch, error) {
+	matcher, err := compileNameMatcher(intent.Name)
+	if err != nil {
+		return nil, err
+	}
 	matches := make([]definitionMatch, 0)
 	for path, data := range idx.Entries {
 		for _, symbol := range data.Symbols {
-			ok, err := globMatch(intent.Name, symbol.Name)
-			if err != nil {
-				return nil, err
-			}
-			if !ok {
+			if !matcher.Match(symbol.Name) {
 				continue
 			}
 			if intent.Kind != nil && symbol.Kind != *intent.Kind {

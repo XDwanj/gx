@@ -126,8 +126,9 @@ func buildService(cmd *cobra.Command) (*query.Service, error) {
 
 func loadIndex(root string, stderr io.Writer) (*index.Index, error) {
 	return index.LoadOrBuildWithOptions(root, index.LoadOptions{
-		Verbose: rootFlags.Verbose,
-		Stderr:  stderr,
+		Verbose:          rootFlags.Verbose,
+		ShowSkippedHints: rootFlags.Verbose,
+		Stderr:           stderr,
 	})
 }
 

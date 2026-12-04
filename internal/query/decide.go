@@ -36,16 +36,24 @@ func (service *Service) resolveTarget(idx *index.Index, intent Intent) (decide.T
 	relPath := normalizeRelativePath(intent.DefinedIn, idx.Root)
 	data, ok := idx.Entries[relPath]
 	if !ok {
-		return decide.Target{}, service.fileLookupError(relPath, idx.Root)
+		loaded, indexable, loadErr := index.LoadFileData(idx.Root, relPath)
+		if loadErr != nil && !os.IsNotExist(loadErr) {
+			return decide.Target{}, loadErr
+		}
+		if loadErr != nil || !indexable {
+			return decide.Target{}, service.fileLookupError(relPath, idx.Root)
+		}
+		data = loaded
+	}
+
+	matcher, err := compileNameMatcher(intent.Name)
+	if err != nil {
+		return decide.Target{}, err
 	}
 
 	matches := make([]index.Symbol, 0)
 	for _, symbol := range data.Symbols {
-		matched, err := globMatch(intent.Name, symbol.Name)
-		if err != nil {
-			return decide.Target{}, err
-		}
-		if !matched {
+		if !matcher.Match(symbol.Name) {
 			continue
 		}
 		if intent.Kind != nil && symbol.Kind != *intent.Kind {
@@ -78,6 +86,11 @@ func (service *Service) resolveTarget(idx *index.Index, intent Intent) (decide.T
 // collectSiblings 收集与 --name 匹配的全部声明作为 AI 判定的对照组。
 // 结果按文件与行号排序，保证 Request 序列化稳定、decide 缓存键可复用。
 func (service *Service) collectSiblings(idx *index.Index, intent Intent) ([]decide.Target, error) {
+	matcher, err := compileNameMatcher(intent.Name)
+	if err != nil {
+		return nil, err
+	}
+
 	paths := make([]string, 0, len(idx.Entries))
 	for relPath := range idx.Entries {
 		paths = append(paths, relPath)
@@ -87,11 +100,7 @@ func (service *Service) collectSiblings(idx *index.Index, intent Intent) ([]deci
 	siblings := make([]decide.Target, 0)
 	for _, relPath := range paths {
 		for _, symbol := range idx.Entries[relPath].Symbols {
-			matched, err := globMatch(intent.Name, symbol.Name)
-			if err != nil {
-				return nil, err
-			}
-			if !matched {
+			if !matcher.Match(symbol.Name) {
 				continue
 			}
 			if intent.Kind != nil && symbol.Kind != *intent.Kind {

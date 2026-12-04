@@ -78,6 +78,7 @@ type SymbolRow struct {
 type DefinitionResult struct {
 	File      string `json:"file" toon:"file"`
 	Line      int    `json:"line" toon:"line"`
+	EndLine   int    `json:"end_line,omitempty" toon:"end_line,omitempty"`
 	Body      string `json:"body" toon:"body"`
 	Truncated bool   `json:"truncated,omitempty" toon:"truncated,omitempty"`
 	Lines     int    `json:"lines,omitempty" toon:"lines,omitempty"`

@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 )
 
 const upstreamIssueURL = "https://github.com/ind-igo/cx/issues/new?template=language-request.yml"
@@ -34,6 +36,19 @@ var supportedLanguages = []string{
 type manifest struct {
 	Installed map[string]bool `json:"installed"`
 }
+
+type cachedManifest struct {
+	path      string
+	exists    bool
+	modTime   time.Time
+	size      int64
+	installed map[string]bool
+}
+
+var (
+	manifestMu    sync.RWMutex
+	manifestCache *cachedManifest
+)
 
 func Add(_ io.Writer, stderr io.Writer, languages []string) error {
 	if len(languages) == 0 {
@@ -109,11 +124,48 @@ func GrammarCacheDir() string {
 }
 
 func IsInstalled(language string) bool {
+	path := manifestPath()
+	info, statErr := os.Stat(path)
+	exists := statErr == nil
+	var modTime time.Time
+	var size int64
+	if exists {
+		modTime = info.ModTime()
+		size = info.Size()
+	}
+
+	manifestMu.RLock()
+	if manifestCache != nil &&
+		manifestCache.path == path &&
+		manifestCache.exists == exists &&
+		(!exists || (manifestCache.modTime.Equal(modTime) && manifestCache.size == size)) {
+		installed := manifestCache.installed[language]
+		manifestMu.RUnlock()
+		return installed
+	}
+	manifestMu.RUnlock()
+
 	state, err := loadManifest()
 	if err != nil {
 		return false
 	}
-	return state.Installed[language]
+
+	copied := make(map[string]bool, len(state.Installed))
+	for name, enabled := range state.Installed {
+		copied[name] = enabled
+	}
+
+	manifestMu.Lock()
+	manifestCache = &cachedManifest{
+		path:      path,
+		exists:    exists,
+		modTime:   modTime,
+		size:      size,
+		installed: copied,
+	}
+	manifestMu.Unlock()
+
+	return copied[language]
 }
 
 func SupportedLanguages() []string {
@@ -130,8 +182,12 @@ func gxCacheDir() string {
 	return filepath.Join(base, "gx")
 }
 
+func manifestPath() string {
+	return filepath.Join(GrammarCacheDir(), "manifest.json")
+}
+
 func loadManifest() (*manifest, error) {
-	path := filepath.Join(GrammarCacheDir(), "manifest.json")
+	path := manifestPath()
 	state := &manifest{Installed: map[string]bool{}}
 	bytes, err := os.ReadFile(path)
 	if err != nil {
@@ -157,7 +213,13 @@ func saveManifest(state *manifest) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(GrammarCacheDir(), "manifest.json"), bytes, 0o644)
+	if err := os.WriteFile(manifestPath(), bytes, 0o644); err != nil {
+		return err
+	}
+	manifestMu.Lock()
+	manifestCache = nil
+	manifestMu.Unlock()
+	return nil
 }
 
 func isSupported(language string) bool {

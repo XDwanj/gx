@@ -64,8 +64,15 @@ func readBody(root string, file string, symbol index.Symbol) (string, int, bool)
 		return "", 0, false
 	}
 	start := int(symbol.ByteStart)
+	lineStart := start
+	for lineStart > 0 && (source[lineStart-1] == ' ' || source[lineStart-1] == '\t') {
+		lineStart--
+	}
+	if lineStart == 0 || source[lineStart-1] == '\n' {
+		start = lineStart
+	}
 	line := bytes.Count(source[:start], []byte{'\n'}) + 1
-	return string(source[symbol.ByteStart:symbol.ByteEnd]), line, true
+	return string(source[start:symbol.ByteEnd]), line, true
 }
 
 func findEnclosingSymbol(symbols []index.Symbol, byteOffset uint) string {

@@ -415,8 +415,8 @@ Markdown support is intentionally limited to `gx overview` for file outlines wit
 - `gx overview [path ...]`: Show a table of contents for one or more files or directories. Markdown outlines include `line`, `level`, and `heading`. Defaults to the current working directory.
 - `gx overview --full <dir>`: Show a fuller per-file directory overview.
 - `gx symbols [--name GLOB] [--kind KIND] [path ...]`: Search symbols across the project and print a declaration index with `file`, `name`, `kind`, and `signature`; terminal output renders `file` as `path/to/file:line`, while `--json` keeps separate `file` and `line`.
-- `gx definition --name GLOB [--kind KIND] [--max-lines N] [path ...]`: Print matching symbol bodies as `{file, line, body}` rows.
-- `gx references --name GLOB [--unique] [path ...]`: Find usages for matching symbol names.
+- `gx definition --name GLOB [--kind KIND] [--max-lines N] [path ...]`: Print matching symbol bodies as numbered source blocks (`file:start-end` + `line | code`); `--json` emits `{file, line, end_line, body}` rows.
+- `gx references --name GLOB [--unique] [path ...]`: Find usages for matching symbol names (skipping `import`/`package` declarations).
 
 `symbols`, `definition`, and `references` also accept `--define-in FILE` to ask AI to disambiguate matches against the symbol defined in `FILE`. This requires `GX_AI_API_KEY` and `GX_AI_BASE_URL`; `GX_AI_MODEL` is optional and defaults to `gpt-4o-mini`. Any OpenAI-compatible endpoint works, for example OpenRouter via `GX_AI_BASE_URL=https://openrouter.ai/api/v1`. AI selections are cached in the project SQLite cache.
 
@@ -451,7 +451,7 @@ Pagination flags:
 - `overview` with multiple paths returns one section per target in both default and `--json` modes.
 - `overview` applies pagination per directory target when multiple paths are supplied.
 - `overview` file mode and Markdown outline mode ignore pagination flags.
-- Result output is an envelope: `rows` holds the result list, `page` holds `total`, `offset`, `next_offset` (present when more results exist), and `out_of_range` (present when `offset` exceeds the result count). The same envelope is emitted in TOON and `--json` modes.
+- Result output for tabular commands (`overview`, `symbols`, `references`) is an envelope (`rows` + `page`) in both TOON and `--json` modes; `definition` prints numbered source blocks by default and uses the JSON envelope with `--json`.
 - `gx overview` with multiple paths emits `sections` instead of `rows`: each section carries `target`, `target_kind`, `rows`, and its own `page`.
 - When results are truncated, `gx` also writes a compact paging hint to `stderr`.
 

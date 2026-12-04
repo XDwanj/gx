@@ -47,6 +47,14 @@ func (service *Service) symbolRows(idx *index.Index, scope Scope, intent Intent)
 }
 
 func (service *Service) symbolRowsInContext(idx *index.Index, scope Scope, intent Intent) ([]SymbolRow, *index.Index, error) {
+	var matcher *nameMatcher
+	if intent.Name != "" {
+		compiled, err := compileNameMatcher(intent.Name)
+		if err != nil {
+			return nil, nil, err
+		}
+		matcher = compiled
+	}
 	resolvedIdx, filter, err := service.resolveQueryContext(idx, scope)
 	if err != nil {
 		return nil, nil, err
@@ -58,14 +66,8 @@ func (service *Service) symbolRowsInContext(idx *index.Index, scope Scope, inten
 			continue
 		}
 		for _, symbol := range data.Symbols {
-			if intent.Name != "" {
-				ok, err := globMatch(intent.Name, symbol.Name)
-				if err != nil {
-					return nil, nil, err
-				}
-				if !ok {
-					continue
-				}
+			if matcher != nil && !matcher.Match(symbol.Name) {
+				continue
 			}
 			if intent.Kind != nil && symbol.Kind != *intent.Kind {
 				continue

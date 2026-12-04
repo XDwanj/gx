@@ -15,8 +15,9 @@ type IndexResult struct {
 
 func Preindex(root string, json bool, verbose bool, stdout io.Writer, stderr io.Writer) error {
 	idx, err := index.LoadOrBuildWithOptions(root, index.LoadOptions{
-		Verbose: verbose,
-		Stderr:  stderr,
+		Verbose:          verbose,
+		ShowSkippedHints: true,
+		Stderr:           stderr,
 	})
 	if err != nil {
 		return err

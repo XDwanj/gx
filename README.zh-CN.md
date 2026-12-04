@@ -369,8 +369,8 @@ flowchart TD
 - `gx overview [path ...]`：输出一个或多个文件或目录的目录式概览；Markdown 大纲包含 `line`、`level`、`heading`；省略路径时默认使用当前工作目录。
 - `gx overview --full <dir>`：输出更完整的目录级逐文件概览。
 - `gx symbols [--name GLOB] [--kind KIND] [path ...]`：在项目范围内搜索符号，并输出带 `file`、`name`、`kind`、`signature` 的声明索引；终端输出里的 `file` 会显示为 `path/to/file:line`，`--json` 仍保留独立的 `file` 和 `line`。
-- `gx definition --name NAME [--kind KIND] [--max-lines N] [path ...]`：输出符号定义体，行格式为 `{file, line, body}`。
-- `gx references --name NAME [--unique] [path ...]`：查找符号引用。
+- `gx definition --name NAME [--kind KIND] [--max-lines N] [path ...]`：默认以带真实行号的源码块（`file:start-end` 与 `line | code`）输出符号定义体；`--json` 输出 `{file, line, end_line, body}` 行结构。
+- `gx references --name NAME [--unique] [path ...]`：查找符号引用（自动跳过 `import`/`package` 声明）。
 
 `symbols`、`definition` 和 `references` 还支持 `--define-in FILE`，用于让 AI 按 `FILE` 中定义的符号对候选结果做消歧。该功能需要设置 `GX_AI_API_KEY` 和 `GX_AI_BASE_URL`；`GX_AI_MODEL` 可选，默认是 `gpt-4o-mini`。任何 OpenAI 兼容端点都可以使用，例如 OpenRouter 配置 `GX_AI_BASE_URL=https://openrouter.ai/api/v1`。AI 筛选结果会缓存到项目 SQLite 缓存中。
 
@@ -392,7 +392,7 @@ gx references --name login --define-in internal/domain/user.go .
 - 默认上限为 `definition=5`、`symbols=100`、`references=50`。
 - `overview` 的目录模式默认不限量，但显式传入 `--limit` 和 `--offset` 仍会生效。
 - `overview` 的文件模式和 Markdown 大纲模式会忽略分页 flags。
-- 结果输出为信封结构：`rows` 是结果列表，`page` 包含 `total`、`offset`、`next_offset`（还有更多结果时出现）和 `out_of_range`（`offset` 越界时出现）。TOON 与 `--json` 输出同一结构。。
+- 列表型命令（`overview`、`symbols`、`references`）的结果输出为信封结构（`rows` + `page`），TOON 与 `--json` 输出同一结构；`definition` 默认输出带行号源码块，`--json` 输出同一 JSON 信封结构。
 - `gx overview` 多路径时输出 `sections`：每个 section 含 `target`、`target_kind`、`rows` 和自己的 `page`。
 - 当结果被截断时，`gx` 还会在 `stderr` 输出紧凑的翻页提示。
 

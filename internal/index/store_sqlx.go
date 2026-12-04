@@ -135,6 +135,91 @@ func saveStore(root string, entries map[string]FileData) error {
 	return tx.Commit()
 }
 
+func applyStoreDiff(root string, deleted []string, updated map[string]FileData) error {
+	if len(deleted) == 0 && len(updated) == 0 {
+		return nil
+	}
+
+	path := CachePathFor(root)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+
+	db, err := openStore(path)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+
+	tx, err := db.Beginx()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	if _, execErr := tx.Exec(
+		`INSERT INTO store_meta (id, version, root) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET version = excluded.version, root = excluded.root`,
+		IndexVersion,
+		root,
+	); execErr != nil {
+		return execErr
+	}
+
+	if len(deleted) > 0 {
+		delStmt, prepErr := tx.Preparex(`DELETE FROM file_entries WHERE path = ?`)
+		if prepErr != nil {
+			return prepErr
+		}
+		defer func() {
+			_ = delStmt.Close()
+		}()
+		for _, relPath := range deleted {
+			if _, execErr := delStmt.Exec(relPath); execErr != nil {
+				return execErr
+			}
+		}
+	}
+
+	if len(updated) > 0 {
+		upsertStmt, prepErr := tx.Preparex(`
+			INSERT INTO file_entries (path, mtime_secs, mtime_nanos, language, symbols_json)
+			VALUES (?, ?, ?, ?, ?)
+			ON CONFLICT(path) DO UPDATE SET
+				mtime_secs = excluded.mtime_secs,
+				mtime_nanos = excluded.mtime_nanos,
+				language = excluded.language,
+				symbols_json = excluded.symbols_json
+		`)
+		if prepErr != nil {
+			return prepErr
+		}
+		defer func() {
+			_ = upsertStmt.Close()
+		}()
+		for relPath, data := range updated {
+			symbolsJSON, encErr := encodeSymbols(data.Symbols)
+			if encErr != nil {
+				return encErr
+			}
+			if _, execErr := upsertStmt.Exec(
+				relPath,
+				data.Meta.MTimeSecs,
+				data.Meta.MTimeNanos,
+				data.Meta.Language,
+				symbolsJSON,
+			); execErr != nil {
+				return execErr
+			}
+		}
+	}
+
+	return tx.Commit()
+}
+
 func openStore(path string) (*sqlx.DB, error) {
 	db, err := sqlx.Open(sqliteDriverName, path)
 	if err != nil {
